@@ -56,6 +56,9 @@ function normalize(sql: string): string {
   return tokens.join('');
 }
 
+/** 所有实例执行过的归一化 UQL，供测试检查渲染契约。 */
+export const executedStatements: string[] = [];
+
 export function openUqlReferenceExecutor(database: string): UqlExecutor & {statements: string[]} {
   const db = new DatabaseSync(database, {readOnly: true});
   const statements: string[] = [];
@@ -91,6 +94,7 @@ export function openUqlReferenceExecutor(database: string): UqlExecutor & {state
   const run = (query: UqlQuery) => {
     const sql = normalize(query.sql);
     statements.push(sql);
+    executedStatements.push(sql);
     const placeholders = sql.match(/\?/g)?.length ?? 0;
     if (placeholders !== query.bindings.length) {
       throw Error(`placeholder count ${placeholders} differs from bindings ${query.bindings.length}: ${sql}`);

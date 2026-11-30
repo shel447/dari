@@ -26,8 +26,21 @@ export interface UqlExecutor {
   close(): Promise<void>;
 }
 
-/** `dari.uqlExecutor` 指向的模块须导出的工厂。 */
+/**
+ * `dari.uqlExecutor` 指向的模块须导出的工厂。每次执行（每次 `createIntegration`）调用一次，
+ * 返回的执行器在该次执行结束后被 `close()`；需要长连接的引擎由工厂自行复用连接池。
+ */
 export type OpenUqlExecutor = (options: { model?: string }) => UqlExecutor | Promise<UqlExecutor>;
+
+/** 复核外部执行器的返回值：错误指明执行器，而不是让 core 归咎于模型。 */
+export function validateUqlPage(page: unknown, counted: boolean): UqlPage {
+  if (!page || !Array.isArray((page as UqlPage).rows)) throw new Error('UQL executor must return {rows: Array}');
+  const total = (page as UqlPage).total;
+  if (counted && (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)) {
+    throw new Error('UQL executor must return a non-negative safe integer total for a count query');
+  }
+  return {rows: (page as UqlPage).rows, total};
+}
 
 function assertExecutor(value: unknown): UqlExecutor {
   if (!value || typeof value !== 'object') throw new Error('openUqlExecutor must return a UqlExecutor');

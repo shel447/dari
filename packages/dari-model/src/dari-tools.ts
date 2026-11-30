@@ -9,7 +9,7 @@ import type {PluginConfig} from './config.ts';
 import type {Knowledge} from './knowledge.ts';
 import type {AttachmentsService,ToolDefinition,ToolExec} from './host.ts';
 import type {TimeContext} from './time-context.ts';
-import {resolveDialect} from './dialect.ts';
+import {DIALECTS,resolveDialect,type RemoteOptions} from './dialect.ts';
 
 
 export function createDariTools(options:{config:PluginConfig['dari'];knowledge:Knowledge;timeContext:TimeContext;attachments?:()=>AttachmentsService|undefined}){
@@ -19,9 +19,9 @@ export function createDariTools(options:{config:PluginConfig['dari'];knowledge:K
  const c=options.config??{};
  const postgresEnv=c.postgresEnv;
  const dialect=resolveDialect({dialect:c.dialect,postgres:!!postgresEnv});
- const remote={postgresEnv,dialect,uqlExecutor:c.uqlExecutor};
- // UQL 与 PostgreSQL 远端不需要本地数据文件；SQLite 远端由 service 以 --database 打开。
- const needsDataFile=!postgresEnv&&dialect!=='Uql';
+ const remote:RemoteOptions={postgresEnv,dialect,uqlExecutor:c.uqlExecutor};
+ // 只有读本地文件的方言需要数据文件，由 service 以 --database 打开。
+ const needsDataFile=DIALECTS[dialect].localFile;
  function worker(database:string,model:string){
   const workerKey=JSON.stringify([database,model,options.config]);
   let w=workers.get(workerKey);if(w)return w;
@@ -87,7 +87,7 @@ export function createDariTools(options:{config:PluginConfig['dari'];knowledge:K
    const proofs=await modelRequest(env.entry,{method:'prepare',source:request.source},signal);
    signal?.throwIfAborted();
    if(closed)throw Error('DARI tools disposed');
-   return execution.request({...request,proofs,database:needsDataFile?env.entry.settings.dataFile:undefined},signal);
+   return execution.request({...request,proofs,model:env.entry.settings.model,database:needsDataFile?env.entry.settings.dataFile:undefined},signal);
   }).finally(()=>{
    pendingSubmits--;
    if(submitQueues.get(env.key)===task)submitQueues.delete(env.key);

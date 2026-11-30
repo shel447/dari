@@ -9,6 +9,7 @@ import {MODEL_ABI_VERSION,type EncodedIntent,type ProofReceipt} from '@local/dar
 import type {Type} from '@local/dari-core';
 import {primaryCodecs} from '@local/dari-core/codecs';
 import type {ModelDialect} from './dialect.ts';
+import {bindTemplate,joinUnionBranches,type BindingContext} from './sql-bindings.ts';
 
 type WireMember={id:string;symbol:string;kind:'dimension'|'measure';logical:string;storage:string;nullable:boolean}&Partial<import("../../dari-core/src/model.ts").MemberCapabilities>;
 type WireDataset={id:string;symbol:string;members:WireMember[]};
@@ -112,45 +113,13 @@ async function buildModelBridge(request:RequestModel,implementationId:string,dia
     };
     function bind(plan:unknown,parameters:unknown[],total=false){
             const {checked,constants,parameterTypes}=plan as {checked:WireTemplate;constants:Map<number,unknown>;parameterTypes:Map<number,Type>};
+            const context:BindingContext={dialect,constants,parameters,parameterTypes};
             const bindings:any[]=[];
-            // Scan SQL tokens: placeholders in quoted text/comments are not bindings.
-            // PostgreSQL reuses `$n` handles, SQLite renders `?n` handles, and the protocol
-            // adds `:__dari_n` parameters; UQL additionally renders bare positional `?` whose
-            // values come from the occurrence-ordered `allocated` array in text order.
             const template=total?checked.total_sql:checked.sql;
             if(!template)throw Error('Model transform contradicts published total row count capability');
-            const positional=dialect==='Uql';
-            const pattern=positional
-                ?/'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|--[^\n]*|\/\*[\s\S]*?\*\/|[?$](\d+)|:__dari_(\d+)|\?/g
-                :/'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*[\s\S]*?\*\/|[?$](\d+)|:__dari_(\d+)/g;
-            const bindSql=(template:string, allocated:WireTemplate["bindings"])=>{
-                const positions=new Map<string,number>();
-                let occurrences=0;
-                return template.replace(pattern,(token,constant,parameter)=>{
-                if(constant===undefined&&parameter===undefined){
-                    if(!positional||token!=='?')return token;
-                    if(occurrences>=allocated.length)throw Error('Model transform contradicts published UQL bindings');
-                    bindings.push(allocated[occurrences++]);
-                    return '?';
-                }
-                const position=positions.get(token);
-                if(dialect==='Postgres'&&position!==undefined)return '$'+position;
-                const index=Number(parameter);
-                const value=constant!==undefined?allocated[Number(constant)-1]:constants.has(index)?constants.get(index):parameters[index];
-                if(value===undefined)throw Error('Missing model binding');
-                let type=parameterTypes.get(index);
-                if(type?.kind==='option')type=type.inner;
-                const unwrapped=value?.tag==='None'?null:value?.tag==='Some'?value.value:value;
-                const encoded=parameter!==undefined&&unwrapped!==null&&type?.codec?type.codec.encode(unwrapped):unwrapped;
-                bindings.push(dialect==='Postgres'&&typeof unwrapped==='boolean'&&type?.name==='Bool'?unwrapped:encoded);
-                positions.set(token,bindings.length);
-                return dialect==='Postgres'?'$'+bindings.length:'?';
-                });
-            };
             const sql=checked.union_branches
-                ?template.replace('__dari_union_branches__',()=>checked.union_branches!.map(branch=>bindSql(branch.sql,branch.bindings)).join(' UNION ALL '))
-                :bindSql(template,checked.bindings);
-            if(positional&&(sql.match(/\?/g)?.length??0)!==bindings.length)throw Error('Model transform contradicts published UQL placeholder count');
+                ?joinUnionBranches(template,checked.union_branches,(branchSql,allocated)=>bindTemplate(branchSql,allocated,context,bindings),dialect)
+                :bindTemplate(template,checked.bindings,context,bindings);
             return {sql,bindings,columns:checked.columns.map(({logical,...column})=>column),max_rows:checked.pivot?.max_rows??checked.max_rows??undefined,pivot:checked.pivot??undefined};
     }
     return {model,bind,stats,contract,codecs,codecModuleSource:contract.codec_module,
