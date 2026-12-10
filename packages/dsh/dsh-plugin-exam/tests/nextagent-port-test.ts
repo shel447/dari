@@ -111,7 +111,7 @@ const tick = (ms = 50) => new Promise(resolve => setTimeout(resolve, ms));
   const translate = (port as any).translate.bind(port);
   const raised = translate('s', {eventType: 'USER_INPUT_REQUIRED', payload: {pendingInputId: 'p1', kind: 'QUESTION',
     interaction: {contentType: 'application/vnd.nextagent.form+json', content: {questions: [{prompt: '窗口？', options: [{label: '近 3 天', value: 'v1'}, {label: '近 7 天', value: 'v2'}]}]}}}});
-  assert.deepEqual(raised, [{type: 'question-raised', pendingId: 'p1', questions: [{id: 'q0', text: '窗口？', options: ['近 3 天', '近 7 天'], multiSelect: false}]}]);
+  assert.deepEqual(raised.map(({form, ...event}) => event), [{type: 'question-raised', pendingId: 'p1', questions: [{id: 'q0', text: '窗口？', options: ['近 3 天', '近 7 天'], multiSelect: false}]}]);
   const approval = translate('s', {eventType: 'USER_INPUT_REQUIRED', payload: {pendingInputId: 'p2', kind: 'AUTHORIZATION',
     source: {kind: 'CAPABILITY', capabilityId: 'dari_submit'}, interaction: {content: {capabilityName: 'dari_submit', prompt: '允许提交？'}}}});
   assert.equal(approval[0].type, 'approval-raised');

@@ -5,6 +5,6 @@
   "type": "module",
   "exports": {".": "./lib/index.mjs", "./package.json": "./package.json"},
   "dsh": {"bundle": {"patch": "./cordis.patch.yml"}},
-  "scripts": {"build": "tsdown", "typecheck": "tsc --noEmit", "test": "node --experimental-strip-types tests/dsh-port-test.ts && node --experimental-strip-types tests/nextagent-port-test.ts"},
+  "scripts": {"build": "tsdown", "typecheck": "tsc --noEmit", "test": "node --experimental-strip-types tests/session-state-test.ts && node --experimental-strip-types tests/dsh-port-test.ts && node --experimental-strip-types tests/nextagent-port-test.ts"},
   "devDependencies": {"@types/node": "catalog:", "tsdown": "catalog:", "typescript": "catalog:"}
 }

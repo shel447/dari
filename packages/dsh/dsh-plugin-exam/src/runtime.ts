@@ -1,3 +1,4 @@
+import {initialSession, reduceSession} from './session-state.ts';
 import type {Profile} from './profile.ts';
 import {measureQuestions, type Dispatch, type PlannedQuestion} from './report.ts';
 import type {CandidatePort, PortEvent} from './port.ts';
@@ -17,9 +18,13 @@ function publicItem(item) {
 function sessionHandler(state, cwd, port: CandidatePort) {
   // 状态机：none → idle → running → pending → running → idle
   let sessionId = state.sessionId;
-  let phase = state.phase ?? (sessionId ? 'running' : 'none');
-  // 所有阻塞型交互（澄清、审批）统一进这个队列，由考官逐条决定，工具不预设立场。
-  const pendingInputs = [];
+  let session = initialSession(state.phase ?? (sessionId ? 'running' : 'none'));
+  function dispatch(event: Parameters<typeof reduceSession>[1]) {
+    const result = reduceSession(session, event);
+    session = result.state;
+    return result.effects;
+  }
+  const ticket = () => ({turn: session.turn, revision: session.revision, id: randomUUID()});
   const offered = new Map();
   let seqAtTurnStart = state.seqAtTurnStart ?? -1;
   let lastReply = '';
@@ -36,91 +41,57 @@ function sessionHandler(state, cwd, port: CandidatePort) {
     const {task_index, task_id, question_number, question_count} = entry;
     return {task_index, task_id, question_number, question_count};
   }
-  const answering = new Set();
   let lastReconcile = -Infinity;
   let reconciliation;
   let sendingPrompt = false;
-  let recovering = false;
-  let inputRevision = 0;
-  let generation = 0;
-  // 事件流由驱动归一化后推入；断线时清空待办并转入对账。
-  const onEvent = (event: PortEvent) => {
-    inputRevision += 1;
-    if (event.type === 'stream-broken') {
-      pendingInputs.length = 0;
-      if (phase === 'pending') {
-        phase = 'running';
-        recovering = true;
-      }
-      return;
-    }
-    if (phase === 'idle' || !sessionId) return;
-    if (event.type === 'pending-cancelled') {
-      const index = pendingInputs.findIndex(item => item.eventId === event.pendingId);
-      if (index >= 0) pendingInputs.splice(index, 1);
-      if (phase === 'pending' && !pendingInputs.length) phase = 'running';
-      return;
-    }
-    const details = event.type === 'question-raised'
-      ? {kind: 'question', questions: event.questions}
-      : {kind: 'approval', toolName: event.toolName, reason: event.reason};
-    const existing = pendingInputs.find(item => item.eventId === event.pendingId);
-    if (existing) Object.assign(existing, details);
-    else pendingInputs.push({...details, context, eventId: event.pendingId});
-    recovering = false;
-    phase = 'pending';
-  };
   let unsubscribe = () => {};
+  let subscription = 0;
   function subscribe() {
+    const current = ++subscription;
     unsubscribe();
-    if (sessionId) unsubscribe = port.subscribe(sessionId, onEvent);
+    if (sessionId) unsubscribe = port.subscribe(sessionId, event => {
+      if (current === subscription) dispatch({type: 'stream', turn: session.turn, event, context});
+    });
   }
   subscribe();
 
   async function reconcile(timeoutMs) {
-    if (reconciliation) return reconciliation;
-    const currentGeneration = generation;
-    const observedInputRevision = inputRevision;
+    const read = ticket();
+    if (reconciliation?.turn === read.turn) return reconciliation.promise;
+    if (!dispatch({type: 'read-start', ticket: read}).includes('query')) return;
     lastReconcile = performance.now();
-    reconciliation = (async () => {
-      const result = await port.settle(sessionId, seqAtTurnStart, timeoutMs);
-      if (currentGeneration !== generation) return;
-      if (result.phase === 'idle' && observedInputRevision === inputRevision) {
-        pendingInputs.length = 0;
-        recovering = false;
-        phase = 'idle';
-        lastReply = result.reply ?? '';
-        if (seqAtTurnStart >= 0 && state.acknowledged !== JSON.stringify([sessionId, seqAtTurnStart])) completed = {kind: 'completed', id: JSON.stringify([sessionId, seqAtTurnStart]), reply: lastReply, context};
-      } else if (result.phase === 'pending' && observedInputRevision === inputRevision) {
-        if (result.pending?.length) {
-          for (const event of result.pending) onEvent(event);
-          return;
+    const promise = port.settle(sessionId, seqAtTurnStart, timeoutMs).then(result => {
+      const effects = dispatch({type: 'summary', ticket: read, result, context});
+      for (const effect of effects) {
+        if (effect === 'recover-pending') port.recoverPending?.(sessionId);
+        if (effect === 'complete') {
+          lastReply = result.reply ?? '';
+          const id = JSON.stringify([sessionId, seqAtTurnStart]);
+          if (seqAtTurnStart >= 0 && state.acknowledged !== id) completed = {kind: 'completed', id, reply: lastReply, context};
         }
-        if (pendingInputs.length) return;
-        recovering = true;
-        port.recoverPending?.(sessionId);
       }
-    })();
-    try { await reconciliation; } finally { reconciliation = undefined; }
+    });
+    reconciliation = {turn: read.turn, promise};
+    try { await promise; } finally { if (reconciliation?.promise === promise) reconciliation = undefined; }
   }
 
   async function waitSettled(timeoutMs) {
     const deadline = performance.now() + timeoutMs;
-    const currentGeneration = generation;
+    const currentGeneration = session.turn;
     for (;;) {
-      if (currentGeneration !== generation) return { status: 'aborted' };
-      if (pendingInputs.length) {
-        for (const item of pendingInputs) {
-          if (!pendingInputs.some(candidate => candidate.eventId === offered.get(item.kind))) offered.set(item.kind, item.eventId);
+      if (currentGeneration !== session.turn) return { status: 'aborted' };
+      if (session.pending.length) {
+        for (const item of session.pending) {
+          if (!session.pending.some(candidate => candidate.eventId === offered.get(item.kind))) offered.set(item.kind, item.eventId);
         }
-        const items = pendingInputs.filter(item => offered.get(item.kind) === item.eventId);
+        const items = session.pending.filter(item => offered.get(item.kind) === item.eventId);
         return { status: 'pending', items: items.map(publicItem) };
       }
-      if (phase === 'idle') return { status: 'done', reply: lastReply };
+      if (session.phase === 'idle') return { status: 'done', reply: lastReply };
       if (!sessionId) throw Error('还没有会话，先 new-session');
       const remaining = deadline - performance.now();
       if (remaining <= 0) {
-        if (recovering) throw Error('宿主仍在等待介入，待办详情尚未恢复，可用 wait 重试');
+        if (session.recovering) throw Error('宿主仍在等待介入，待办详情尚未恢复，可用 wait 重试');
         return { status: 'waiting' };
       }
       if (!sendingPrompt && performance.now() - lastReconcile >= 10_000) {
@@ -133,7 +104,7 @@ function sessionHandler(state, cwd, port: CandidatePort) {
 
   const answerPending = async (item, byQuestion, next?: PlannedQuestion) => {
     if (!item) throw new Error('当前没有待澄清的问题');
-    const currentGeneration = generation;
+    const currentGeneration = session.turn;
     const answers = Object.fromEntries(item.questions.map(q => [q.id, byQuestion[q.id] ?? '']));
     if (next) {
       const last = item.questions.at(-1);
@@ -143,22 +114,14 @@ function sessionHandler(state, cwd, port: CandidatePort) {
     const nextContext = next && questionContext(next);
     if (next) context = nextContext;
     try {
-      await port.answerQuestion(sessionId, item.eventId, answers);
-      const index = pendingInputs.indexOf(item);
-      if (currentGeneration !== generation) throw Error('会话已更换');
-      if (index >= 0) pendingInputs.splice(index, 1);
-      offered.delete(item.kind);
-      lastReconcile = -Infinity;
-      phase = pendingInputs.length ? 'pending' : 'running';
+      await submitAnswer(item, () => port.answerQuestion(sessionId, item.eventId, answers, item.form));
       if (next) {
         dispatches.push({question: next, after: seqAtTurnStart, answers: item.questions.map(q => ({id: q.id, custom: answers[q.id]}))});
         position += 1;
       }
     } catch (error) {
-      if (next) {
-        for (const pending of pendingInputs) {
-          if (pending.context === nextContext) pending.context = previousContext;
-        }
+      if (next && currentGeneration === session.turn) {
+        dispatch({type: 'restore-context', current: nextContext, previous: previousContext});
         context = previousContext;
       }
       throw error;
@@ -169,17 +132,25 @@ function sessionHandler(state, cwd, port: CandidatePort) {
   async function answerApproval(item, decision) {
     if (decision !== 'allow' && decision !== 'reject') throw new Error('approve 需要 allow 或 reject');
     if (!item) throw new Error('当前没有待审批的请求');
-    const currentGeneration = generation;
-    await port.answerApproval(sessionId, item.eventId, decision);
-    const index = pendingInputs.indexOf(item);
-    if (currentGeneration !== generation) throw Error('会话已更换');
-    if (index >= 0) pendingInputs.splice(index, 1);
-    offered.delete(item.kind);
+    await submitAnswer(item, () => port.answerApproval(sessionId, item.eventId, decision));
+  }
+
+  async function submitAnswer(item, execute) {
+    const operation = ticket();
+    const commands = dispatch({type: 'answer-start', ticket: operation, pendingId: item.eventId});
+    if (!commands.includes('submit-answer')) throw Error('待办已失效或正在投递');
+    try { await execute(); } catch (error) {
+      dispatch({type: 'answer-end', ticket: operation, pendingId: item.eventId, success: false});
+      throw error;
+    }
+    const effects = dispatch({type: 'answer-end', ticket: operation, pendingId: item.eventId, success: true});
+    if (!effects.includes('answer-accepted')) throw Error('会话已更换');
+    if (offered.get(item.kind) === item.eventId) offered.delete(item.kind);
     lastReconcile = -Infinity;
   }
 
   function nextItems() {
-    const pending = pendingInputs.filter(item => !answering.has(item));
+    const pending = session.pending.filter(item => !session.answers.has(item.eventId));
     if (pending.length) {
       const presented = new Set();
       return pending.map(item => {
@@ -189,19 +160,18 @@ function sessionHandler(state, cwd, port: CandidatePort) {
       });
     }
     if (completed) return [{...completed, question}];
-    if (sessionId && (phase === 'running' || phase === 'pending') && !sendingPrompt && !answering.size && performance.now() - lastReconcile >= 10_000) {
+    if (sessionId && (session.phase === 'running' || session.phase === 'pending') && !sendingPrompt && !session.answers.size && performance.now() - lastReconcile >= 10_000) {
       void reconcile(1000).catch(() => {});
     }
     return [];
   }
 
   async function answer(kind, itemId, sendAnswer) {
-    const item = pendingInputs.find(candidate => candidate.kind === kind &&
+    const item = session.pending.find(candidate => candidate.kind === kind &&
       (itemId === undefined ? candidate.eventId === offered.get(kind) : String(candidate.eventId) === itemId));
     if (!item) throw Error('待办已失效或尚未呈现');
-    if (answering.has(item)) throw Error('正在投递这项决策');
-    answering.add(item);
-    try { await sendAnswer(item); } finally { answering.delete(item); }
+    if (session.answers.has(item.eventId)) throw Error('正在投递这项决策');
+    await sendAnswer(item);
   }
 
   let creating = false;
@@ -225,13 +195,13 @@ function sessionHandler(state, cwd, port: CandidatePort) {
 
     if (method === 'POST' && path === '/advance') {
       if (!plan.length) return send(409, {error: '会话没有任务清单'});
-      if (advancing || sendingPrompt || answering.size) return send(409, {error: '会话正在处理决策'});
+      if (advancing || sendingPrompt || session.answers.size) return send(409, {error: '会话正在处理决策'});
       advancing = true;
       try {
-        if (sessionId && (phase === 'running' || phase === 'pending') && !pendingInputs.length && !unconfirmedPrompt) {
+        if (sessionId && (session.phase === 'running' || session.phase === 'pending') && !session.pending.length && !unconfirmedPrompt) {
           await reconcile(1000);
         }
-        if (!unconfirmedPrompt && (pendingInputs.length || phase !== 'idle' || (position >= 0 && !completed && !queueFinished))) {
+        if (!unconfirmedPrompt && (session.pending.length || session.phase !== 'idle' || (position >= 0 && !completed && !queueFinished))) {
           return send(409, {error: '当前轮次尚未完成'});
         }
         const next = plan[position + 1];
@@ -258,14 +228,14 @@ function sessionHandler(state, cwd, port: CandidatePort) {
 
     if (method === 'POST' && path === '/clarify') {
       const {items, advance} = payload;
-      if (advancing || answering.size) return send(409, {error: '会话正在处理决策'});
+      if (advancing || session.answers.size) return send(409, {error: '会话正在处理决策'});
       const ids = Array.isArray(items) ? items.map(entry => entry.item_id) : [];
       if (!ids.length || new Set(ids).size !== ids.length ||
-          ids.some(id => !pendingInputs.some(item => item.kind === 'question' && String(item.eventId) === id))) {
+          ids.some(id => !session.pending.some(item => item.kind === 'question' && String(item.eventId) === id))) {
         return send(409, {error: '请使用不同的有效澄清待办 ID'});
       }
       for (const entry of items) {
-        const pending = pendingInputs.find(item => String(item.eventId) === entry.item_id);
+        const pending = session.pending.find(item => String(item.eventId) === entry.item_id);
         if (!entry.answers || Object.keys(entry.answers).length !== pending.questions.length ||
             pending.questions.some(question => !Object.hasOwn(entry.answers, question.id) ||
               typeof entry.answers[question.id] !== 'string')) {
@@ -273,7 +243,7 @@ function sessionHandler(state, cwd, port: CandidatePort) {
         }
       }
       const next = advance === true ? plan[position + 1] : undefined;
-      if (advance === true && (!next || next.task_index !== plan[position]?.task_index || pendingInputs.length !== items.length)) {
+      if (advance === true && (!next || next.task_index !== plan[position]?.task_index || session.pending.length !== items.length)) {
         return send(409, {error: '续问须回答当前全部待办，且任务还有下一问'});
       }
       advancing = true;
@@ -293,13 +263,13 @@ function sessionHandler(state, cwd, port: CandidatePort) {
     if (method === 'GET' && path === '/report') {
       const snapshot = [...dispatches];
       if (!snapshot.length) return send(200, {rows: []});
-      if (advancing || sendingPrompt || phase !== 'idle') throw Error('请在当前问完成后生成考官报告');
+      if (advancing || sendingPrompt || session.phase !== 'idle') throw Error('请在当前问完成后生成考官报告');
       const after = snapshot[0].after;
       const events = await port.timeline(sessionId, after);
       return send(200, {rows: measureQuestions(events, snapshot, payload.profile as Profile)});
     }
 
-    if (method === 'GET' && path === '/state') return send(200, { sessionId: sessionId ?? null, cwd, phase, pending: pendingInputs.map(publicItem) });
+    if (method === 'GET' && path === '/state') return send(200, { sessionId: sessionId ?? null, cwd, phase: session.phase, pending: session.pending.map(publicItem) });
 
     if (method === 'POST' && path === '/approve') {
       return read(async ({ decision, timeoutSeconds, defer, itemId }) => {
@@ -313,20 +283,19 @@ function sessionHandler(state, cwd, port: CandidatePort) {
 
     if (method === 'POST' && path === '/new-session') {
       return read(async ({cwd: requestedCwd, title, agentPreset}) => {
-        if (creating) return send(409, {error: '正在创建会话'});
+        if (creating || advancing || sendingPrompt || session.answers.size) return send(409, {error: '会话正在处理请求'});
         creating = true;
         try {
           const directory = requestedCwd === undefined ? cwd : resolveWorkspace(requestedCwd);
           const created = await port.createSession({title, agentPreset, cwd: directory});
           cwd = created.workspace ?? directory;
           sessionId = created.sessionId;          // 放弃旧会话
-          generation += 1;                        // 旧一轮的等待一并作废
+          dispatch({type: 'turn', phase: 'idle'});
           offered.clear();
-          pendingInputs.length = 0; phase = 'idle'; seqAtTurnStart = -1; lastReply = '';
+          seqAtTurnStart = -1; lastReply = '';
           completed = undefined; question = null; context = null;
           plan = []; position = -1; queueFinished = false; unconfirmedPrompt = undefined;
-          recovering = false; lastReconcile = -Infinity;
-          unsubscribe();
+          lastReconcile = -Infinity;
           subscribe();
           // 回执只带有值的字段：NextAgent 不支持改标题，DSH 改标题失败时不带 title。
           const reply: Record<string, unknown> = {sessionId, cwd};
@@ -353,42 +322,45 @@ function sessionHandler(state, cwd, port: CandidatePort) {
               sendingPrompt = false;
             }
           }
-          const previousGeneration = generation;
-          if (phase === 'running' && !pendingInputs.length && !sendingPrompt) await reconcile(1000);
-          if (previousGeneration !== generation) throw Error('会话或轮次已更换');
-          if (phase !== 'idle' || sendingPrompt || pendingInputs.length) {
-            const blocked = pendingInputs.length
-              ? pendingInputs.map(i => i.kind === 'approval' ? `等待审批 ${i.toolName}` : '等待澄清').join(' / ')
+          const previousGeneration = session.turn;
+          if (session.phase === 'running' && !session.pending.length && !sendingPrompt) await reconcile(1000);
+          if (previousGeneration !== session.turn) throw Error('会话或轮次已更换');
+          if (session.phase !== 'idle' || sendingPrompt || session.pending.length) {
+            const blocked = session.pending.length
+              ? session.pending.map(i => i.kind === 'approval' ? `等待审批 ${i.toolName}` : '等待澄清').join(' / ')
               : '考生作答中';
             throw new Error(`当前不能发问（${blocked}）`);
           }
           if (!text?.trim()) throw new Error('ask 需要文本');
           if (plan.length && (position >= 0 || advancing) && !requestId) throw Error('任务清单须通过 Advance 推进');
-          const previous = {completed, question, context, seqAtTurnStart, lastReply, phase};
-          const currentGeneration = ++generation;
+          const previous = {completed, question, context, seqAtTurnStart, lastReply, phase: session.phase};
+          dispatch({type: 'turn', phase: 'idle'});
+          const currentGeneration = session.turn;
+          if (previous.seqAtTurnStart >= 0) subscribe();
           const target = sessionId;
           sendingPrompt = true;
           try {
             const view = await port.snapshot(target);
-            if (currentGeneration !== generation) throw Error('会话已更换');
+            if (currentGeneration !== session.turn) throw Error('会话已更换');
             if (view.running) {
-              phase = 'running';
+              dispatch({type: 'phase', phase: 'running'});
               throw Error('当前会话仍有活动，请用 wait 查看');
             }
             completed = undefined;
             question = questionId ?? text.match(/^任务 ([A-Z0-9]+-\d+)：/)?.[1] ?? null;
             context = nextContext ?? null;
             seqAtTurnStart = view.cursor;
-            phase = 'running';
+            dispatch({type: 'phase', phase: 'running'});
             lastReply = '';
             lastReconcile = -Infinity;
             if (requestId) unconfirmedPrompt = requestId;
             await deliverPrompt(requestId ?? randomUUID(), text);
             unconfirmedPrompt = undefined;
-            if (currentGeneration !== generation) throw Error('会话已更换');
+            if (currentGeneration !== session.turn) throw Error('会话已更换');
           } catch (error) {
-            if (currentGeneration === generation && !unconfirmedPrompt) {
-              ({completed, question, context, seqAtTurnStart, lastReply, phase} = previous);
+            if (currentGeneration === session.turn && !unconfirmedPrompt) {
+              ({completed, question, context, seqAtTurnStart, lastReply} = previous);
+              dispatch({type: 'phase', phase: previous.phase});
             }
             throw error;
           } finally {
@@ -401,7 +373,7 @@ function sessionHandler(state, cwd, port: CandidatePort) {
 
     return send(404, { error: 'not found' });
   };
-  return {handle, nextItems, created: () => Boolean(sessionId), id: () => sessionId, close() { unsubscribe(); }};
+  return {handle, nextItems, created: () => Boolean(sessionId), id: () => sessionId, close() { subscription++; dispatch({type: 'turn', phase: 'none'}); unsubscribe(); }};
 }
 
 export function resolveWorkspace(cwd) {

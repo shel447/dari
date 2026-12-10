@@ -19,8 +19,6 @@ export class NextAgentPort implements CandidatePort {
   /** 会话 → 按派发顺序保存的请求坐标。dispatchId 是考官生成的派发号，requestId 是 NextAgent 返回的请求号。 */
   private readonly runs = new Map<string, Run[]>();
   private readonly aborts = new Map<string, AbortController>();
-  /** 待办 ID → 原始表单，回答时用它把文本映射回选项 value。 */
-  private readonly forms = new Map<string, any[]>();
   /** 待办 ID → 已投递的答复，形状与 DSH 的 ask_user_question 回执一致，报告据此定位推进下一问的澄清。 */
   private readonly delivered = new Map<string, {id: string; custom: string}[]>();
 
@@ -151,14 +149,12 @@ export class NextAgentPort implements CandidatePort {
         return [{type: 'approval-raised', pendingId: String(payload.pendingInputId), toolName: 'HUMAN_HANDOFF', reason: '考生请求转交人工处理，无法自动应答'}];
       }
       const raw = payload.interaction?.content?.questions ?? [];
-      this.forms.set(String(payload.pendingInputId), raw);
       const questions: PortQuestion[] = raw.map((q: any, index: number) => ({
         id: `q${index}`, text: String(q.prompt ?? ''), options: (q.options ?? []).map((o: any) => String(o.label ?? o.value)), multiSelect: Boolean(q.multiple),
       }));
-      return questions.length ? [{type: 'question-raised', pendingId: String(payload.pendingInputId), questions}] : [];
+      return questions.length ? [{type: 'question-raised', pendingId: String(payload.pendingInputId), questions, form: raw}] : [];
     }
     if (type === 'USER_INPUT_RECEIVED' || type === 'USER_INPUT_TIMEOUT' || type === 'USER_INPUT_CANCELED') {
-      this.forms.delete(String(payload.pendingInputId));
       return [{type: 'pending-cancelled', pendingId: String(payload.pendingInputId)}];
     }
     return [];
@@ -204,9 +200,9 @@ export class NextAgentPort implements CandidatePort {
     return '';
   }
 
-  async answerQuestion(sessionId: string, pendingId: string, answers: Record<string, string>) {
+  async answerQuestion(sessionId: string, pendingId: string, answers: Record<string, string>, form?: unknown) {
     // 回答时需要原始表单把文本映射回选项 value。
-    const questions = this.forms.get(pendingId) ?? [];
+    const questions = Array.isArray(form) ? form : [];
     const values: string[][] = [];
     const kinds: string[] = [];
     for (const [index, question] of questions.entries()) {
@@ -218,7 +214,7 @@ export class NextAgentPort implements CandidatePort {
     const body = values.length ? {answers: values, answerKinds: kinds} : {answers: Object.values(answers).map(text => [text])};
     await this.call('POST', `/sessions/${sessionId}/pending-inputs/${encodeURIComponent(pendingId)}/answer`, body);
     // 记录考官给出的原始答复，供接收事件生成与 DSH 同形的回执。
-    this.delivered.set(pendingId, Object.entries(answers).map(([id, custom]) => ({id, custom})));
+    this.delivered.set(JSON.stringify([sessionId, pendingId]), Object.entries(answers).map(([id, custom]) => ({id, custom})));
   }
 
   async answerApproval(sessionId: string, pendingId: string, decision: 'allow' | 'reject') {
@@ -299,7 +295,7 @@ export class NextAgentPort implements CandidatePort {
     }
     if (type === 'USER_INPUT_RECEIVED') {
       // 带上已投递的答复：报告用澄清回执里的 answers 定位 advance 推进的下一问。
-      const answers = this.delivered.get(String(payload.pendingInputId)) ?? [];
+      const answers = this.delivered.get(JSON.stringify([sessionId, String(payload.pendingInputId)])) ?? [];
       return {seq, time, type: 'tool/result', data: {callId: String(payload.pendingInputId),
         message: {toolCallId: String(payload.pendingInputId), content: [{type: 'text', text: JSON.stringify({answers})}]}}};
     }

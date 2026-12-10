@@ -6,7 +6,7 @@ export type PortQuestion = {id: string; text: string; options?: string[]; multiS
 
 /** 驱动推给状态机的事件。状态机只认这一组，不解析框架原始事件。 */
 export type PortEvent =
-  | {type: 'question-raised'; pendingId: string; questions: PortQuestion[]}
+  | {type: 'question-raised'; pendingId: string; questions: PortQuestion[]; form?: unknown}
   | {type: 'approval-raised'; pendingId: string; toolName: string; reason: string}
   | {type: 'pending-cancelled'; pendingId: string}
   | {type: 'stream-broken'};
@@ -40,7 +40,7 @@ export interface SessionPort {
   /** 请求驱动重新投递考官尚未收到的待办。 */
   recoverPending?(sessionId: string): void;
   /** 回答一条澄清待办。answers 按问题 id 给出文本。 */
-  answerQuestion(sessionId: string, pendingId: string, answers: Record<string, string>): Promise<void>;
+  answerQuestion(sessionId: string, pendingId: string, answers: Record<string, string>, form?: unknown): Promise<void>;
   /** 回答一条审批待办。 */
   answerApproval(sessionId: string, pendingId: string, decision: 'allow' | 'reject'): Promise<void>;
   /** 释放连接资源。 */
